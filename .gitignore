@@ -1,0 +1,20 @@
+# Node (Frontend)
+node_modules/
+dist/
+build/
+
+# Python (Backend Django)
+__pycache__/
+*.pyc
+venv/
+.env
+
+# Logs
+*.log
+
+# Sistema
+.DS_Store
+
+# Carpeta que NO quieres subir
+claude/
+.claude/

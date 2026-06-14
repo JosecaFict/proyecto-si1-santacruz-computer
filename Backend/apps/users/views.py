@@ -1,12 +1,36 @@
+"""
+views.py — Vistas del módulo de Usuarios
+
+Contiene toda la lógica de autenticación y gestión de usuarios del sistema.
+
+AUTENTICACIÓN JWT:
+  El token JWT se genera con rest_framework_simplejwt y contiene:
+  { user_id, username, name, email, role, telefono }
+  No hay refresh tokens — el token expira según SIMPLE_JWT en settings.py.
+
+BLOQUEO DE CUENTAS (_failed dict en memoria):
+  Los intentos fallidos se rastrean en el dict _failed.
+  Esquema de bloqueo progresivo:
+  - 3 intentos → bloqueo temporal 1 minuto
+  - 6 intentos → bloqueo temporal 5 minutos
+  - 7+ intentos → bloqueo permanente (requiere desbloqueo del admin)
+  ADVERTENCIA: _failed se resetea si el servidor se reinicia.
+
+RECUPERACIÓN DE CONTRASEÑA (_otps dict en memoria):
+  Los OTPs son 6 dígitos numéricos (ej: 483921).
+  Expiran a los 10 minutos. Funcionan para tabla 'usuario' y 'cliente'.
+  ADVERTENCIA: _otps se resetea si el servidor se reinicia.
+
+CORREO OTP:
+  Enviado vía API HTTP de Brevo (ex Sendinblue). Ver apps/users/brevo_service.py.
+  Variables de entorno: BREVO_API_KEY, BREVO_FROM_EMAIL, BREVO_FROM_NAME.
+"""
 import random
-import string
 import time
 from collections import defaultdict
 from datetime import timedelta
 
 from django.utils import timezone
-from django.core.mail import send_mail
-from django.conf import settings as django_settings
 from django.contrib.auth.hashers import make_password
 
 from rest_framework import viewsets, status
@@ -18,13 +42,14 @@ from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import Usuario, Cliente
 from .serializers import UsuarioSerializer, ClienteSerializer
+from .brevo_service import enviar_otp
 from apps.audit.utils import log_action, actor_from_request
 
-# In-memory block tracker: username → {count, locked_until}
+# Rastrea intentos fallidos de login: username → {count, locked_until (timestamp)}
 _failed: dict = defaultdict(lambda: {'count': 0, 'locked_until': 0.0})
 
-# In-memory OTP store for all users (otp_recovery table does not exist in DB)
-# identifier → {code, expires_at, email, entity_id, tabla}
+# Almacena OTPs activos en memoria (tabla otp_recovery no existe en la BD)
+# clave: identifier (username o correo) → {code, expires_at, email, entity_id, tabla}
 _otps: dict = {}
 
 
@@ -442,7 +467,7 @@ class ChangePasswordView(APIView):
 
 def _lookup_user_by_identifier(identifier: str):
     """
-    Returns (id, email, tabla) tuple if found, else None.
+    Returns (id, email, tabla, nombre) tuple if found, else None.
     tabla is 'usuario' or 'cliente'.
     Searches usuario first, then cliente.
     """
@@ -450,28 +475,31 @@ def _lookup_user_by_identifier(identifier: str):
     if '@' not in identifier:
         with connection.cursor() as cursor:
             cursor.execute(
-                "SELECT idusuario, email FROM usuario WHERE username = %s AND activo = TRUE LIMIT 1",
+                "SELECT idusuario, email, nombre_completo FROM usuario "
+                "WHERE username = %s AND activo = TRUE LIMIT 1",
                 [identifier],
             )
             row = cursor.fetchone()
         if row:
-            email = row[1] or ''
-            return (row[0], email, 'usuario')
+            return (row[0], row[1] or '', 'usuario', row[2] or '')
     # Buscar en cliente por usuario_login o correo
     with connection.cursor() as cursor:
         if '@' in identifier:
             cursor.execute(
-                "SELECT idcliente, correo FROM cliente WHERE correo = %s LIMIT 1",
+                "SELECT idcliente, correo, nombre, apellido FROM cliente "
+                "WHERE correo = %s LIMIT 1",
                 [identifier],
             )
         else:
             cursor.execute(
-                "SELECT idcliente, correo FROM cliente WHERE usuario_login = %s LIMIT 1",
+                "SELECT idcliente, correo, nombre, apellido FROM cliente "
+                "WHERE usuario_login = %s LIMIT 1",
                 [identifier],
             )
         row = cursor.fetchone()
     if row:
-        return (row[0], row[1] or '', 'cliente')
+        nombre_completo = f'{row[2] or ""} {row[3] or ""}'.strip()
+        return (row[0], row[1] or '', 'cliente', nombre_completo)
     return None
 
 
@@ -494,45 +522,26 @@ class ForgotPasswordView(APIView):
         if found is None:
             return Response({'message': 'Si los datos son correctos, recibirás un código en tu correo.'})
 
-        entity_id, email, tabla = found
+        entity_id, email, tabla, nombre = found
 
         if not email:
             return Response({'message': 'Si los datos son correctos, recibirás un código en tu correo.'})
 
-        # Generate 6-character OTP (uppercase letters + digits)
-        characters = string.ascii_uppercase + string.digits
-        code       = ''.join(random.choices(characters, k=6))
+        # OTP de 6 dígitos numéricos (ej: 483921)
+        code       = ''.join(random.choices('0123456789', k=6))
         expires_at = timezone.now() + timedelta(minutes=10)
         _otps[identifier] = {
-            'code':      code,
+            'code':       code,
             'expires_at': expires_at,
-            'email':     email,
-            'entity_id': entity_id,
-            'tabla':     tabla,
+            'email':      email,
+            'entity_id':  entity_id,
+            'tabla':      tabla,
         }
 
-        subject  = 'Código de recuperación - SantaCruz Computer'
-        body_txt = (
-            f'Hola,\n\n'
-            f'Recibiste este correo porque solicitaste recuperar tu contraseña en SantaCruz Computer.\n\n'
-            f'Tu código de verificación es:\n\n'
-            f'    {code}\n\n'
-            f'Este código es válido por 10 minutos.\n'
-            f'Si no solicitaste este cambio, puedes ignorar este mensaje con seguridad.\n\n'
-            f'— Equipo SantaCruz Computer'
-        )
-        try:
-            send_mail(
-                subject=subject,
-                message=body_txt,
-                from_email=django_settings.DEFAULT_FROM_EMAIL,
-                recipient_list=[email],
-                fail_silently=False,
-            )
-        except Exception as e:
-            import logging
-            logger = logging.getLogger(__name__)
-            logger.error(f'Failed to send OTP email to {email}: {e}')
+        enviado = enviar_otp(email, code, nombre)
+        if not enviado:
+            # Fallback de debug: si Brevo falla, dejar el código en logs para
+            # poder testear el reset sin email. NO usar en producción real.
             print(f'\n{"="*50}\nOTP para {identifier} ({tabla}): {code}\n{"="*50}\n')
 
         return Response({'message': 'Si los datos son correctos, recibirás un código en tu correo.'})
